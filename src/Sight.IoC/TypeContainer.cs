@@ -12,9 +12,9 @@ namespace Sight.IoC;
 public class TypeContainer : TypeResolver, ITypeContainer, IDisposalTracker, IDisposable, IAsyncDisposable
 {
     private readonly ICollection<Registration> _registrations;
-    private readonly object _disposeLock = new object();
-    private List<object>? _owned = new List<object>();
-    private HashSet<object>? _ownedSet = new HashSet<object>(DisposalHelpers.ReferenceComparer.Instance);
+    private readonly object _ownedLock = new object();
+    private List<object>? _owned;
+    private HashSet<object>? _ownedSet;
     private volatile bool _disposed;
 
     /// <summary>
@@ -55,16 +55,7 @@ public class TypeContainer : TypeResolver, ITypeContainer, IDisposalTracker, IDi
     }
 
     /// <inheritdoc />
-    public bool IsDisposed
-    {
-        get
-        {
-            lock (_disposeLock)
-            {
-                return _disposed;
-            }
-        }
-    }
+    public bool IsDisposed => _disposed;
 
     /// <inheritdoc />
     public void Track(object instance)
@@ -75,12 +66,13 @@ public class TypeContainer : TypeResolver, ITypeContainer, IDisposalTracker, IDi
         if (!DisposalHelpers.IsDisposable(instance))
             return;
 
-        lock (_disposeLock)
+        lock (_ownedLock)
         {
             if (!_disposed)
             {
-                if (_ownedSet!.Add(instance))
-                    _owned!.Add(instance);
+                _ownedSet ??= new HashSet<object>(DisposalHelpers.ReferenceComparer.Instance);
+                if (_ownedSet.Add(instance))
+                    (_owned ??= new List<object>()).Add(instance);
 
                 return;
             }
@@ -156,7 +148,7 @@ public class TypeContainer : TypeResolver, ITypeContainer, IDisposalTracker, IDi
 
     private List<object>? TakeOwned()
     {
-        lock (_disposeLock)
+        lock (_ownedLock)
         {
             if (_disposed)
                 return null;
