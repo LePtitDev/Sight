@@ -67,6 +67,7 @@ public class TypeResolver : ITypeResolver
     /// <inheritdoc />
     public bool TryResolveActivator(RegistrationId identifier, ResolveOptions resolveOptions, [NotNullWhen(true)] out Func<object>? activator)
     {
+        ThrowIfDisposed();
         var type = identifier.Type;
         if (!resolveOptions.NewInstance)
         {
@@ -167,6 +168,7 @@ public class TypeResolver : ITypeResolver
     /// <inheritdoc />
     public bool TryResolveInvoker(MethodInfo method, object? instance, ResolveOptions resolveOptions, [NotNullWhen(true)] out Func<object?>? invoker)
     {
+        ThrowIfDisposed();
         if (instance != null && (method.DeclaringType == null || !method.DeclaringType.IsInstanceOfType(instance)))
             throw new IoCException("Instance not assignable to declaring type of method");
 
@@ -175,6 +177,14 @@ public class TypeResolver : ITypeResolver
 
         resolveOptions.IsAsync |= typeof(Task).IsAssignableFrom(method.ReturnType);
         return TryCreateInvoker(this, method, resolveOptions, p => method.Invoke(instance, p), out invoker);
+    }
+
+    /// <summary>
+    /// Called before each resolution, an implementation that can be disposed throws an <see cref="ObjectDisposedException"/> when it is disposed
+    /// </summary>
+    /// <exception cref="ObjectDisposedException"/>
+    protected virtual void ThrowIfDisposed()
+    {
     }
 
     /// <summary>
@@ -264,47 +274,100 @@ public class TypeResolver : ITypeResolver
 
         activator = null;
         return false;
+    }
 
-        // Order constructors by complexity, so we try to inject maximum of services
-        static IEnumerable<ConstructorInfo> OrderConstructors(IReadOnlyCollection<ConstructorInfo> constructors, ResolveOptions resolveOptions)
+    /// <summary>
+    /// Select the constructor that <see cref="TryCreateActivator"/> would call: constructors are ordered by complexity
+    /// and the first one whose parameters can all be injected is chosen
+    /// </summary>
+    internal static bool TrySelectConstructor(ITypeResolver typeResolver, Type type, ResolveOptions resolveOptions, Func<RegistrationId, bool>? isAvailable, out ConstructorInfo? constructor, out bool isSatisfied)
+    {
+        constructor = null;
+        isSatisfied = false;
+        if (!type.IsClass || type.IsAbstract || type.IsGenericTypeDefinition || type.IsValueType || ExcludedTypesForAutoResolve.Contains(type))
+            return false;
+
+        ConstructorInfo? preferred = null;
+        foreach (var candidate in OrderConstructors(type.GetConstructors(), resolveOptions))
         {
-            if (constructors.Count < 2)
-                return constructors;
-
-            return constructors.OrderByDescending(x =>
+            preferred ??= candidate;
+            if (candidate.GetParameters().All(p => IsParameterSatisfied(typeResolver, p, resolveOptions, isAvailable)))
             {
-                var parameters = x.GetParameters();
-                if (parameters.Length == 0)
-                    return 0;
-
-                // Compute a score constructor complexity
-                double notDefaultFactor = parameters.Length + 1;
-                var abstractFactor = notDefaultFactor * notDefaultFactor;
-                var score = parameters.Length +
-                       parameters.Count(p => !p.HasDefaultValue) / notDefaultFactor +
-                       parameters.Count(p => p.ParameterType.IsAbstract) / abstractFactor;
-
-                // Increase score with corresponding named parameters (high)
-                foreach (var parameter in resolveOptions.NamedParameters)
-                {
-                    score += 100 * parameters.Count(p => p.Name == parameter.Key);
-                }
-
-                // Increase score with corresponding typed parameters (normal)
-                foreach (var parameter in resolveOptions.TypedParameters)
-                {
-                    score += 10 * parameters.Count(p => p.ParameterType == parameter.Key);
-                }
-
-                // Increase score with assignable additional parameters (low)
-                foreach (var parameter in resolveOptions.AdditionalParameters)
-                {
-                    score += parameters.Count(p => p.ParameterType.IsInstanceOfType(parameter));
-                }
-
-                return score;
-            });
+                constructor = candidate;
+                isSatisfied = true;
+                return true;
+            }
         }
+
+        constructor = preferred;
+        return preferred != null;
+    }
+
+    /// <summary>
+    /// Same rule as the parameters loop of <see cref="TryCreateInvoker"/>, without building anything
+    /// </summary>
+    private static bool IsParameterSatisfied(ITypeResolver typeResolver, ParameterInfo parameter, ResolveOptions resolveOptions, Func<RegistrationId, bool>? isAvailable)
+    {
+        if (resolveOptions.NamedParameters.TryGetValue(parameter.Name!, out var value))
+            return IsInstanceOrNull(parameter.ParameterType, value);
+
+        if (resolveOptions.TypedParameters.TryGetValue(parameter.ParameterType, out value))
+            return IsInstanceOrNull(parameter.ParameterType, value);
+
+        if (resolveOptions.AdditionalParameters.TryGetLast(x => parameter.ParameterType.IsInstanceOfType(x), out _))
+            return true;
+
+        var parameterType = resolveOptions.IsAsync ? AsyncHelpers.GetTaskType(parameter.ParameterType) : parameter.ParameterType;
+        var registrationId = new RegistrationId(parameterType);
+        return typeResolver.TryResolveActivator(registrationId, CreateParameterOptions(resolveOptions), out _) ||
+               isAvailable?.Invoke(registrationId) == true ||
+               parameter.DefaultValue != DBNull.Value;
+
+        static bool IsInstanceOrNull(Type type, object? instance)
+        {
+            return instance == null ? !type.IsValueType : type.IsInstanceOfType(instance);
+        }
+    }
+
+    // Order constructors by complexity, so we try to inject maximum of services
+    private static IEnumerable<ConstructorInfo> OrderConstructors(IReadOnlyCollection<ConstructorInfo> constructors, ResolveOptions resolveOptions)
+    {
+        if (constructors.Count < 2)
+            return constructors;
+
+        return constructors.OrderByDescending(x =>
+        {
+            var parameters = x.GetParameters();
+            if (parameters.Length == 0)
+                return 0;
+
+            // Compute a score constructor complexity
+            double notDefaultFactor = parameters.Length + 1;
+            var abstractFactor = notDefaultFactor * notDefaultFactor;
+            var score = parameters.Length +
+                   parameters.Count(p => !p.HasDefaultValue) / notDefaultFactor +
+                   parameters.Count(p => p.ParameterType.IsAbstract) / abstractFactor;
+
+            // Increase score with corresponding named parameters (high)
+            foreach (var parameter in resolveOptions.NamedParameters)
+            {
+                score += 100 * parameters.Count(p => p.Name == parameter.Key);
+            }
+
+            // Increase score with corresponding typed parameters (normal)
+            foreach (var parameter in resolveOptions.TypedParameters)
+            {
+                score += 10 * parameters.Count(p => p.ParameterType == parameter.Key);
+            }
+
+            // Increase score with assignable additional parameters (low)
+            foreach (var parameter in resolveOptions.AdditionalParameters)
+            {
+                score += parameters.Count(p => p.ParameterType.IsInstanceOfType(parameter));
+            }
+
+            return score;
+        });
     }
 
     internal static ResolveOptions CreateParameterOptions(ResolveOptions resolveOptions)

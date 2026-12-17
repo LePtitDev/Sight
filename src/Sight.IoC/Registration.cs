@@ -46,6 +46,16 @@ public class Registration
     public ResolvePredicate? Predicate { get; }
 
     /// <summary>
+    /// Concrete type that is built by constructor injection, as a function of the requested service type (generic registrations)
+    /// </summary>
+    internal Func<Type, Type>? ImplementationTypeResolver { get; set; }
+
+    /// <summary>
+    /// Dependencies declared by an expression registration
+    /// </summary>
+    internal IReadOnlyList<RegistrationId>? DeclaredDependencies { get; set; }
+
+    /// <summary>
     /// Explain why the registration is not resolvable (used for exception messages only)
     /// </summary>
     internal Func<Type, ResolveOptions, List<Type>, IReadOnlyList<ResolveFailure>>? Explainer { get; set; }

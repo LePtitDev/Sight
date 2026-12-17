@@ -1,5 +1,4 @@
-﻿using System.Collections.Concurrent;
-using System.Collections.Immutable;
+﻿using System.Collections.Immutable;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq.Expressions;
 using System.Reflection;
@@ -291,14 +290,30 @@ public static class IoCExtensions
     /// <summary>
     /// Register a service resolver
     /// </summary>
+    /// <remarks>A lazy registration is a singleton (see <see cref="Lifetime.Singleton"/>), otherwise the service is transient</remarks>
     /// <exception cref="IoCException"/>
     public static void RegisterType(this ITypeContainer typeContainer, Type type, Type? asType = null, string? name = null, bool lazy = false)
     {
-        RegisterType(typeContainer, type, new[] { asType ?? type }, name, lazy);
+        RegisterType(typeContainer, type, new[] { asType ?? type }, ToLifetime(lazy), name);
     }
 
     /// <inheritdoc cref="RegisterType(ITypeContainer,Type,Type?,string?,bool)"/>
     public static void RegisterType(this ITypeContainer typeContainer, Type type, Type[] asTypes, string? name = null, bool lazy = false)
+    {
+        RegisterType(typeContainer, type, asTypes, ToLifetime(lazy), name);
+    }
+
+    /// <summary>
+    /// Register a service resolver with an explicit lifetime
+    /// </summary>
+    /// <exception cref="IoCException"/>
+    public static void RegisterType(this ITypeContainer typeContainer, Type type, Type? asType, Lifetime lifetime, string? name = null)
+    {
+        RegisterType(typeContainer, type, new[] { asType ?? type }, lifetime, name);
+    }
+
+    /// <inheritdoc cref="RegisterType(ITypeContainer,Type,Type?,Lifetime,string?)"/>
+    public static void RegisterType(this ITypeContainer typeContainer, Type type, Type[] asTypes, Lifetime lifetime, string? name = null)
     {
         if (type.IsAbstract)
             throw new IoCException($"Cannot register abstract type '{type}'");
@@ -326,70 +341,42 @@ public static class IoCExtensions
             }
         }
 
-        if (lazy)
+        var cache = lifetime == Lifetime.Singleton ? new SingletonCache() : null;
+        var tracker = typeContainer as IDisposalTracker;
+        Func<Type, Type> typeResolver = type.IsGenericTypeDefinition ? baseType => type.MakeGenericType(baseType.GetGenericArguments()) : _ => type;
+
+        typeContainer.Register(new Registration(asTypes, ResolveDelegate, name, ResolvePredicate)
         {
-            object? instance = null;
-            RegisterTypeImpl(typeContainer, type, asTypes, name, type.IsGenericTypeDefinition ? baseType => type.MakeGenericType(baseType.GetGenericArguments()) : _ => type, t => GetLazyInstance(type, t, instance) != null, t => GetLazyInstance(type, t, instance)!, (t, x) => AddOrUpdateInstance(type, t, ref instance, x));
-        }
-        else
+            ImplementationTypeResolver = typeResolver,
+            Explainer = (t, options, stack) => ResolveDiagnostics.ExplainAutoCreate(typeContainer, typeResolver(t), options, stack)
+        });
+
+        bool ResolvePredicate(Type t, ResolveOptions options)
         {
-            RegisterTypeImpl(typeContainer, type, asTypes, name, type.IsGenericTypeDefinition ? baseType => type.MakeGenericType(baseType.GetGenericArguments()) : _ => type, _ => false, _ => default!, null);
+            var resolvedType = typeResolver(t);
+            return (cache != null && cache.Contains(resolvedType)) || TypeResolver.TryCreateActivator(typeContainer, resolvedType, options, out _);
         }
 
-        static void RegisterTypeImpl(ITypeContainer typeContainer, Type type, Type[] asTypes, string? name, Func<Type, Type> typeResolver, Func<Type, bool> predicate, Func<Type, object> resolver, Action<Type, object>? onResolved)
+        object ResolveDelegate(Type t, ResolveOptions options)
         {
-            typeContainer.Register(new Registration(asTypes, ResolveDelegate, name, ResolvePredicate)
+            var resolvedType = typeResolver(t);
+            if (cache == null)
+                return Create(resolvedType, options);
+
+            DisposalHelpers.ThrowIfDisposed(tracker);
+            return cache.GetOrCreate(resolvedType, () =>
             {
-                Explainer = (t, options, stack) => ResolveDiagnostics.ExplainAutoCreate(typeContainer, typeResolver(t), options, stack)
+                var instance = Create(resolvedType, options);
+                DisposalHelpers.TrackCreated(tracker, instance);
+                return instance;
             });
-
-            bool ResolvePredicate(Type t, ResolveOptions options)
-            {
-                var resolvedType = typeResolver(t);
-                return predicate(resolvedType) || TypeResolver.TryCreateActivator(typeContainer, resolvedType, options, out _);
-            }
-
-            object ResolveDelegate(Type t, ResolveOptions options)
-            {
-                var resolvedType = typeResolver(t);
-                if (predicate(resolvedType))
-                    return resolver(resolvedType);
-
-                var instance = TypeResolver.TryCreateActivator(typeContainer, resolvedType, options, out var activator)
-                    ? activator()
-                    : throw new IoCException(ResolveDiagnostics.BuildMessage($"Cannot auto resolve '{ResolveDiagnostics.GetTypeName(resolvedType)}'", () => ResolveDiagnostics.ExplainAutoCreate(typeContainer, resolvedType, options)));
-                onResolved?.Invoke(resolvedType, instance);
-                return instance;
-            }
         }
 
-        static object? GetLazyInstance(Type type, Type resolvedType, object? instance)
+        object Create(Type resolvedType, ResolveOptions options)
         {
-            if (instance == null)
-                return null;
-
-            if (!type.IsGenericTypeDefinition)
-                return instance;
-
-            return ((ConcurrentDictionary<string, object>)instance).TryGetValue(GetLazyKey(resolvedType), out var value) ? value : null;
-        }
-
-        static void AddOrUpdateInstance(Type type, Type resolvedType, ref object? instance, object value)
-        {
-            if (!type.IsGenericTypeDefinition)
-            {
-                instance = value;
-            }
-            else
-            {
-                var dict = instance ??= new ConcurrentDictionary<string, object>();
-                ((ConcurrentDictionary<string, object>)dict).AddOrUpdate(GetLazyKey(resolvedType), value, (_, _) => value);
-            }
-        }
-
-        static string GetLazyKey(Type resolvedType)
-        {
-            return string.Join(";", resolvedType.GetGenericArguments().Select(x => x.FullName));
+            return TypeResolver.TryCreateActivator(typeContainer, resolvedType, options, out var activator)
+                ? activator()
+                : throw new IoCException(ResolveDiagnostics.BuildMessage($"Cannot auto resolve '{ResolveDiagnostics.GetTypeName(resolvedType)}'", () => ResolveDiagnostics.ExplainAutoCreate(typeContainer, resolvedType, options)));
         }
     }
 
@@ -405,36 +392,65 @@ public static class IoCExtensions
         RegisterType(typeContainer, typeof(T), typeof(TBase), name, lazy);
     }
 
+    /// <inheritdoc cref="RegisterType(ITypeContainer,Type,Type?,Lifetime,string?)"/>
+    public static void RegisterType<T>(this ITypeContainer typeContainer, Lifetime lifetime, string? name = null)
+    {
+        RegisterType(typeContainer, typeof(T), (Type?)null, lifetime, name);
+    }
+
+    /// <inheritdoc cref="RegisterType(ITypeContainer,Type,Type?,Lifetime,string?)"/>
+    public static void RegisterType<T, TBase>(this ITypeContainer typeContainer, Lifetime lifetime, string? name = null) where T : TBase
+    {
+        RegisterType(typeContainer, typeof(T), typeof(TBase), lifetime, name);
+    }
+
     /// <summary>
     /// Register a service resolver
     /// </summary>
+    /// <remarks>A lazy registration is a singleton (see <see cref="Lifetime.Singleton"/>), otherwise the service is transient</remarks>
     public static void RegisterProvider(this ITypeRegistrar typeRegistrar, Type type, ResolveDelegate resolver, string? name = null, bool lazy = false)
     {
-        if (lazy)
-        {
-            object? instance = null;
-            typeRegistrar.Register(new Registration(type, (t, o) => instance ??= resolver(t, o), name));
-        }
-        else
-        {
-            typeRegistrar.Register(new Registration(type, resolver, name));
-        }
+        RegisterProvider(typeRegistrar, type, resolver, ToLifetime(lazy), name);
     }
 
-    /// <inheritdoc cref="RegisterProvider"/>
+    /// <inheritdoc cref="RegisterProvider(ITypeRegistrar,Type,ResolveDelegate,string?,bool)"/>
     public static void RegisterProvider<T>(this ITypeRegistrar typeRegistrar, ResolveDelegate<T> resolver, string? name = null, bool lazy = false) where T : notnull
     {
-        RegisterProvider(typeRegistrar, typeof(T), (t, o) => resolver(t, o), name, lazy);
+        RegisterProvider(typeRegistrar, typeof(T), (t, o) => resolver(t, o), ToLifetime(lazy), name);
+    }
+
+    /// <summary>
+    /// Register a service resolver with an explicit lifetime
+    /// </summary>
+    public static void RegisterProvider(this ITypeRegistrar typeRegistrar, Type type, ResolveDelegate resolver, Lifetime lifetime, string? name = null)
+    {
+        typeRegistrar.Register(new Registration(type, Singleton(typeRegistrar, type, resolver, lifetime), name));
+    }
+
+    /// <inheritdoc cref="RegisterProvider(ITypeRegistrar,Type,ResolveDelegate,Lifetime,string?)"/>
+    public static void RegisterProvider<T>(this ITypeRegistrar typeRegistrar, ResolveDelegate<T> resolver, Lifetime lifetime, string? name = null) where T : notnull
+    {
+        RegisterProvider(typeRegistrar, typeof(T), (t, o) => resolver(t, o), lifetime, name);
     }
 
     /// <summary>
     /// Register a service created by an expression. Dependencies are declared with <see cref="Arg.Of{T}"/> and resolved from the container
     /// </summary>
+    /// <remarks>A lazy registration is a singleton (see <see cref="Lifetime.Singleton"/>), otherwise the service is transient</remarks>
     /// <example>
     /// <code>container.RegisterExpression&lt;IService&gt;(() => new MyService(Arg.Of&lt;IDependency&gt;()));</code>
     /// </example>
     /// <exception cref="IoCException"/>
     public static void RegisterExpression<T>(this ITypeContainer typeContainer, Expression<Func<T>> expression, string? name = null, bool lazy = false) where T : notnull
+    {
+        RegisterExpression(typeContainer, expression, ToLifetime(lazy), name);
+    }
+
+    /// <summary>
+    /// Register a service created by an expression with an explicit lifetime
+    /// </summary>
+    /// <exception cref="IoCException"/>
+    public static void RegisterExpression<T>(this ITypeContainer typeContainer, Expression<Func<T>> expression, Lifetime lifetime, string? name = null) where T : notnull
     {
         var (factory, dependencies) = ExpressionHelpers.Compile(expression);
 
@@ -453,19 +469,13 @@ public static class IoCExtensions
             return factory(args);
         };
 
-        if (lazy)
-        {
-            object? instance = null;
-            var innerResolver = resolver;
-            resolver = (t, o) => instance ??= innerResolver(t, o);
-        }
-
-        typeContainer.Register(new Registration(typeof(T), resolver, name, (_, options) =>
+        typeContainer.Register(new Registration(typeof(T), Singleton(typeContainer, typeof(T), resolver, lifetime), name, (_, options) =>
         {
             var dependencyOptions = GetDependencyOptions(options);
             return dependencies.All(x => typeContainer.IsResolvable(x, dependencyOptions));
         })
         {
+            DeclaredDependencies = dependencies,
             Explainer = (_, options, stack) =>
             {
                 var dependencyOptions = GetDependencyOptions(options);
@@ -489,10 +499,137 @@ public static class IoCExtensions
         RegisterProvider(typeRegistrar, type, (_, _) => value, name);
     }
 
-    /// <inheritdoc cref="RegisterInstance"/>
+    /// <inheritdoc cref="RegisterInstance(ITypeRegistrar,Type,object,string?)"/>
     public static void RegisterInstance<T>(this ITypeRegistrar typeRegistrar, T value, string? name = null) where T : notnull
     {
         RegisterInstance(typeRegistrar, typeof(T), value, name);
+    }
+
+    /// <summary>
+    /// Register a service instance and indicates if the container owns it.
+    /// An owned instance is disposed with the container, in the reverse order of creation. An instance that is not owned is never disposed by the container
+    /// </summary>
+    /// <exception cref="IoCException">The instance is owned but the registrar cannot own instances (see <see cref="IDisposalTracker"/>)</exception>
+    public static void RegisterInstance(this ITypeRegistrar typeRegistrar, Type type, object value, bool owned, string? name = null)
+    {
+        if (!type.IsInstanceOfType(value))
+            throw new IoCException($"Value is not instance of type '{type}' (Current: {value})");
+
+        if (owned)
+        {
+            if (typeRegistrar is not IDisposalTracker tracker)
+                throw new IoCException($"The registrar '{typeRegistrar.GetType()}' cannot own instances, it does not implement {nameof(IDisposalTracker)}");
+
+            tracker.Track(value);
+        }
+
+        RegisterProvider(typeRegistrar, type, (_, _) => value, name);
+    }
+
+    /// <inheritdoc cref="RegisterInstance(ITypeRegistrar,Type,object,bool,string?)"/>
+    public static void RegisterInstance<T>(this ITypeRegistrar typeRegistrar, T value, bool owned, string? name = null) where T : notnull
+    {
+        RegisterInstance(typeRegistrar, typeof(T), value, owned, name);
+    }
+
+    private static Lifetime ToLifetime(bool lazy)
+    {
+        return lazy ? Lifetime.Singleton : Lifetime.Transient;
+    }
+
+    /// <summary>
+    /// Wrap a resolver so a singleton is created only once (per resolved type for generic registrations), even with concurrent resolutions
+    /// </summary>
+    private static ResolveDelegate Singleton(ITypeRegistrar registrar, Type registeredType, ResolveDelegate resolver, Lifetime lifetime)
+    {
+        if (lifetime != Lifetime.Singleton)
+            return resolver;
+
+        var cache = new SingletonCache();
+        var tracker = registrar as IDisposalTracker;
+        return (t, o) =>
+        {
+            DisposalHelpers.ThrowIfDisposed(tracker);
+            return cache.GetOrCreate(registeredType.IsGenericTypeDefinition ? t : registeredType, () =>
+            {
+                var instance = resolver(t, o);
+                DisposalHelpers.TrackCreated(tracker, instance);
+                return instance;
+            });
+        };
+    }
+
+    /// <summary>
+    /// Get what the service registered for <paramref name="identifier"/> requires, without building it. It applies the rule of the resolution:
+    /// for a registration by type, the constructor is the one that <c>Resolve</c> would call (the most complete constructor whose parameters can all be injected),
+    /// so <see cref="ConstructionInfo.ParameterTypes"/> are the services it requires.
+    /// <list type="bullet">
+    /// <item><description>A registration by provider (factory) or by instance is <see cref="ConstructionInfo.IsOpaque"/></description></item>
+    /// <item><description>A registration by expression gives the dependencies declared with <see cref="Arg.Of{T}"/></description></item>
+    /// <item><description>Like the resolution, the last registration wins, but its predicate is ignored: the service is described even if its dependencies cannot be resolved (<see cref="ConstructionInfo.IsSatisfied"/> is then false)</description></item>
+    /// <item><description>When no registration exists, a concrete type is described only if <see cref="ResolveOptions.AutoResolve"/> is set</description></item>
+    /// </list>
+    /// </summary>
+    /// <param name="typeResolver">Resolver that holds the registrations</param>
+    /// <param name="identifier">Service to describe</param>
+    /// <param name="resolveOptions">Resolution options (they influence the choice of the constructor like they do for a resolution)</param>
+    /// <param name="isAvailable">Services that are not registered yet but will be (for example provided later): they are considered injectable</param>
+    /// <returns>The description, or null when the service is not registered (or cannot be built)</returns>
+    /// <exception cref="IoCException"/>
+    public static ConstructionInfo? GetConstruction(this ITypeResolver typeResolver, RegistrationId identifier, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        resolveOptions ??= ResolveOptions.Default;
+        var registrations = typeResolver.SafeGetRegistrations();
+        var type = identifier.Type;
+
+        Registration? registration = null;
+        if (!resolveOptions.NewInstance)
+        {
+            registration = registrations.LastOrDefault(x => TypeResolver.IsRegistrationFor(typeResolver, x, identifier));
+            if (registration == null && type.IsConstructedGenericType)
+            {
+                var genericIdentifier = new RegistrationId(type.GetGenericTypeDefinition()) { Name = identifier.Name };
+                registration = registrations.LastOrDefault(x => TypeResolver.IsRegistrationFor(typeResolver, x, genericIdentifier));
+            }
+        }
+
+        if (registration == null)
+        {
+            return resolveOptions.AutoResolve || resolveOptions.NewInstance ? DescribeType(typeResolver, type, resolveOptions, isAvailable) : null;
+        }
+
+        if (registration.ImplementationTypeResolver != null)
+            return DescribeType(typeResolver, registration.ImplementationTypeResolver(type), resolveOptions, isAvailable);
+
+        if (registration.DeclaredDependencies != null)
+        {
+            var dependencyOptions = new ResolveOptions { AutoResolve = resolveOptions.AutoWiring, AutoWiring = resolveOptions.AutoWiring };
+            var satisfied = registration.DeclaredDependencies.All(x => typeResolver.IsResolvable(x, dependencyOptions) || isAvailable?.Invoke(x) == true);
+            return new ConstructionInfo(null, null, registration.DeclaredDependencies, satisfied);
+        }
+
+        return ConstructionInfo.Opaque;
+
+        static ConstructionInfo? DescribeType(ITypeResolver typeResolver, Type type, ResolveOptions resolveOptions, Func<RegistrationId, bool>? isAvailable)
+        {
+            if (!TypeResolver.TrySelectConstructor(typeResolver, type, resolveOptions, isAvailable, out var constructor, out var isSatisfied))
+                return null;
+
+            var dependencies = constructor!.GetParameters().Select(x => new RegistrationId(x.ParameterType)).ToArray();
+            return new ConstructionInfo(type, constructor, dependencies, isSatisfied);
+        }
+    }
+
+    /// <inheritdoc cref="GetConstruction(ITypeResolver,RegistrationId,ResolveOptions?,Func{RegistrationId,bool}?)"/>
+    public static ConstructionInfo? GetConstruction(this ITypeResolver typeResolver, Type type, string? name = null, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        return GetConstruction(typeResolver, new RegistrationId(type) { Name = name }, resolveOptions, isAvailable);
+    }
+
+    /// <inheritdoc cref="GetConstruction(ITypeResolver,RegistrationId,ResolveOptions?,Func{RegistrationId,bool}?)"/>
+    public static ConstructionInfo? GetConstruction<T>(this ITypeResolver typeResolver, string? name = null, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        return GetConstruction(typeResolver, typeof(T), name, resolveOptions, isAvailable);
     }
 
     /// <summary>

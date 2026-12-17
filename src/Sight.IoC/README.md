@@ -115,6 +115,65 @@ container.RegisterType(typeof(MyService<>), typeof(IService<>));
 var service = container.Resolve<IService<string>>();
 ```
 
+## Lifetimes
+
+Every registration has an explicit lifetime:
+
+* `Lifetime.Transient` (default): a new instance is created for each resolution.
+* `Lifetime.Singleton`: a single instance is created on first resolution and shared. The creation is atomic, so concurrent resolutions never create two instances (this includes registrations made with a provider or an expression). Generic registrations get one instance per closed type.
+
+```csharp
+container.RegisterType<MyService, IService>(Lifetime.Singleton);
+container.RegisterProvider<IOther>((t, o) => new Other(), Lifetime.Singleton);
+container.RegisterExpression<IThird>(() => new Third(Arg.Of<IService>()), Lifetime.Singleton);
+```
+
+The `lazy: true` parameter of the existing methods is still supported, it is the same as `Lifetime.Singleton`.
+
+## Disposal
+
+`TypeContainer` implements `IDisposable` and `IAsyncDisposable`. It owns:
+
+* the singletons it created (including singletons created by a provider or an expression),
+* the instances registered as owned: `container.RegisterInstance(new MyService(), owned: true)`.
+
+When the container is disposed, those instances are disposed in the **reverse order of their creation** (so a service is disposed before its dependencies). `DisposeAsync` prefers `IAsyncDisposable` to `IDisposable`, `Dispose` prefers `IDisposable` (an `IAsyncDisposable`-only service is waited on a thread-pool thread). Every instance is disposed even if one throws, the failures are then rethrown (as an `AggregateException` when there are several).
+
+Transient instances are never tracked and an instance registered without `owned: true` is never disposed by the container (you keep its ownership).
+
+Once disposed, any resolution or registration throws an `ObjectDisposedException`.
+
+```csharp
+await using var container = new TypeContainer();
+container.RegisterType<MyService>(Lifetime.Singleton);
+
+container.Resolve<MyService>();
+// MyService is disposed with the container
+```
+
+Custom containers can take part in this by implementing `IDisposalTracker`.
+
+## Inspecting what a service requires
+
+`GetConstruction` tells what a registered service needs **without building it**. For a registration by type it applies the rule of the resolution: constructors are ordered by complexity and the first one whose parameters can all be injected is chosen.
+
+```csharp
+container.RegisterType<MyService, IService>();
+
+var info = container.GetConstruction<IService>();
+// info.ImplementationType = MyService
+// info.ParameterTypes     = the types of the constructor that Resolve would call
+// info.IsSatisfied        = all of them can be injected
+```
+
+* A registration by provider (factory) or by instance is **opaque**: `info.IsOpaque` is true and nothing is known about its dependencies.
+* A registration by expression gives the dependencies declared with `Arg.Of<T>()`.
+* The result is `null` when nothing is registered for the service (a concrete type is described only with `ResolveOptions.AutoResolve`).
+* When a dependency is not registered yet but will be, declare it with the `isAvailable` parameter so it is considered injectable. With missing dependencies `IsSatisfied` is false and `Constructor` is the most complete constructor.
+* `IEnumerable<T>`, arrays and other built-in resolutions are not described.
+
+This allows to walk the dependency graph transitively: call `GetConstruction` for each type of `ParameterTypes`.
+
 ## Resolution
 
 You can resolve a service by calling `Resolve` method...

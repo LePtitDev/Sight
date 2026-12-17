@@ -10,26 +10,53 @@ namespace Sight.IoC.MsDI;
 public static class IoCExtensions
 {
     /// <summary>
-    /// Register services from <see cref="IServiceCollection"/>. A <see cref="IServiceProvider"/> can be required to resolve some services
+    /// Register services from <see cref="IServiceCollection"/>, with the semantic of Microsoft Dependency Injection:
+    /// <list type="bullet">
+    /// <item><description><see cref="ServiceLifetime.Singleton"/> is a singleton, <see cref="ServiceLifetime.Transient"/> is transient and <see cref="ServiceLifetime.Scoped"/> is an instance of the root scope (a singleton)</description></item>
+    /// <item><description>Instances, types (including open generics) and factories are supported. The container owns the singletons it creates, not the instances</description></item>
+    /// <item><description><see cref="IServiceProvider"/>, <see cref="IServiceScopeFactory"/> and <see cref="IServiceProviderIsService"/> are registered when they are not</description></item>
+    /// </list>
+    /// A <see cref="IServiceProvider"/> given in resolve options takes precedence over the registered one when a factory is called
     /// </summary>
+    /// <exception cref="IoCException">A keyed service is registered (not supported), nothing is registered in this case</exception>
     public static void RegisterServicesCollection(this ITypeContainer typeContainer, IServiceCollection serviceCollection)
     {
         foreach (var descriptor in serviceCollection)
         {
+            if (descriptor.IsKeyedService)
+                throw new IoCException($"Keyed services are not supported by Sight.IoC: service '{descriptor.ServiceType}' is registered with the key '{descriptor.ServiceKey}'");
+        }
+
+        RegisterInfrastructure(typeContainer);
+
+        foreach (var descriptor in serviceCollection)
+        {
+            var lifetime = descriptor.Lifetime == ServiceLifetime.Transient ? Lifetime.Transient : Lifetime.Singleton;
             if (descriptor.ImplementationFactory != null)
             {
-                typeContainer.Register(new Registration(descriptor.ServiceType, 
-                    resolver: (_, o) => descriptor.ImplementationFactory(ResolveServiceProvider(typeContainer, o)),
-                    predicate: (_, o) => IsServiceProviderResolvable(typeContainer, o)));
+                var factory = descriptor.ImplementationFactory;
+                typeContainer.RegisterProvider(descriptor.ServiceType, (_, o) => factory(ResolveServiceProvider(typeContainer, o)), lifetime);
             }
             else if (descriptor.ImplementationType != null)
             {
-                typeContainer.RegisterType(descriptor.ImplementationType, descriptor.ServiceType);
+                typeContainer.RegisterType(descriptor.ImplementationType, descriptor.ServiceType, lifetime);
             }
             else if (descriptor.ImplementationInstance != null)
             {
                 typeContainer.RegisterInstance(descriptor.ServiceType, descriptor.ImplementationInstance);
             }
+        }
+
+        static void RegisterInfrastructure(ITypeContainer typeContainer)
+        {
+            if (!typeContainer.IsRegistered<IServiceProvider>())
+                typeContainer.RegisterInstance<IServiceProvider>(new ServiceProvider(typeContainer));
+
+            if (!typeContainer.IsRegistered<IServiceScopeFactory>())
+                typeContainer.RegisterInstance<IServiceScopeFactory>(new ServiceScopeFactory(typeContainer));
+
+            if (!typeContainer.IsRegistered<IServiceProviderIsService>())
+                typeContainer.RegisterInstance<IServiceProviderIsService>(new ServiceProviderIsService(typeContainer));
         }
 
         static IServiceProvider ResolveServiceProvider(ITypeResolver typeContainer, ResolveOptions resolveOptions)
@@ -39,18 +66,12 @@ public static class IoCExtensions
                    resolveOptions.NamedParameters.Select(x => x.Value).OfType<IServiceProvider>().FirstOrDefault() ??
                    typeContainer.Resolve<IServiceProvider>()!;
         }
-
-        static bool IsServiceProviderResolvable(ITypeResolver typeContainer, ResolveOptions resolveOptions)
-        {
-            return resolveOptions.AdditionalParameters.OfType<IServiceProvider>().Any() ||
-                   resolveOptions.TypedParameters.Select(x => x.Value).OfType<IServiceProvider>().Any() ||
-                   resolveOptions.NamedParameters.Select(x => x.Value).OfType<IServiceProvider>().Any() ||
-                   typeContainer.IsResolvable<IServiceProvider>();
-        }
     }
 
     /// <summary>
-    /// Get a <see cref="IServiceProvider"/> wrapped to a <see cref="ITypeResolver"/>
+    /// Get a <see cref="IServiceProvider"/> wrapped to a <see cref="ITypeResolver"/>.
+    /// It also provides <see cref="IServiceScopeFactory"/> and <see cref="IServiceProviderIsService"/>, and supports <see cref="ServiceProviderServiceExtensions.GetRequiredService(IServiceProvider,Type)"/>.
+    /// Scopes are minimal: services of any lifetime are resolved from the container, so disposing a scope never disposes a singleton
     /// </summary>
     public static IServiceProvider GetServiceProvider(this ITypeResolver typeResolver)
     {
@@ -80,20 +101,5 @@ public static class IoCExtensions
     public static IServiceProvider BuildServiceProvider(this ITypeResolver typeResolver)
     {
         return BuildServicesCollection(typeResolver).BuildServiceProvider();
-    }
-
-    private class ServiceProvider : IServiceProvider
-    {
-        private readonly ITypeResolver _typeResolver;
-
-        public ServiceProvider(ITypeResolver typeResolver)
-        {
-            _typeResolver = typeResolver;
-        }
-
-        public object? GetService(Type serviceType)
-        {
-            return _typeResolver.Resolve(serviceType, resolveOptions: new ResolveOptions { IsOptional = true });
-        }
     }
 }
