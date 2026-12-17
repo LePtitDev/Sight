@@ -347,6 +347,7 @@ public static class IoCExtensions
 
         typeContainer.Register(new Registration(asTypes, ResolveDelegate, name, ResolvePredicate)
         {
+            ImplementationTypeResolver = typeResolver,
             Explainer = (t, options, stack) => ResolveDiagnostics.ExplainAutoCreate(typeContainer, typeResolver(t), options, stack)
         });
 
@@ -474,6 +475,7 @@ public static class IoCExtensions
             return dependencies.All(x => typeContainer.IsResolvable(x, dependencyOptions));
         })
         {
+            DeclaredDependencies = dependencies,
             Explainer = (_, options, stack) =>
             {
                 var dependencyOptions = GetDependencyOptions(options);
@@ -555,6 +557,79 @@ public static class IoCExtensions
                 return instance;
             });
         };
+    }
+
+    /// <summary>
+    /// Get what the service registered for <paramref name="identifier"/> requires, without building it. It applies the rule of the resolution:
+    /// for a registration by type, the constructor is the one that <c>Resolve</c> would call (the most complete constructor whose parameters can all be injected),
+    /// so <see cref="ConstructionInfo.ParameterTypes"/> are the services it requires.
+    /// <list type="bullet">
+    /// <item><description>A registration by provider (factory) or by instance is <see cref="ConstructionInfo.IsOpaque"/></description></item>
+    /// <item><description>A registration by expression gives the dependencies declared with <see cref="Arg.Of{T}"/></description></item>
+    /// <item><description>Like the resolution, the last registration wins, but its predicate is ignored: the service is described even if its dependencies cannot be resolved (<see cref="ConstructionInfo.IsSatisfied"/> is then false)</description></item>
+    /// <item><description>When no registration exists, a concrete type is described only if <see cref="ResolveOptions.AutoResolve"/> is set</description></item>
+    /// </list>
+    /// </summary>
+    /// <param name="typeResolver">Resolver that holds the registrations</param>
+    /// <param name="identifier">Service to describe</param>
+    /// <param name="resolveOptions">Resolution options (they influence the choice of the constructor like they do for a resolution)</param>
+    /// <param name="isAvailable">Services that are not registered yet but will be (for example provided later): they are considered injectable</param>
+    /// <returns>The description, or null when the service is not registered (or cannot be built)</returns>
+    /// <exception cref="IoCException"/>
+    public static ConstructionInfo? GetConstruction(this ITypeResolver typeResolver, RegistrationId identifier, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        resolveOptions ??= ResolveOptions.Default;
+        var registrations = typeResolver.SafeGetRegistrations();
+        var type = identifier.Type;
+
+        Registration? registration = null;
+        if (!resolveOptions.NewInstance)
+        {
+            registration = registrations.LastOrDefault(x => TypeResolver.IsRegistrationFor(typeResolver, x, identifier));
+            if (registration == null && type.IsConstructedGenericType)
+            {
+                var genericIdentifier = new RegistrationId(type.GetGenericTypeDefinition()) { Name = identifier.Name };
+                registration = registrations.LastOrDefault(x => TypeResolver.IsRegistrationFor(typeResolver, x, genericIdentifier));
+            }
+        }
+
+        if (registration == null)
+        {
+            return resolveOptions.AutoResolve || resolveOptions.NewInstance ? DescribeType(typeResolver, type, resolveOptions, isAvailable) : null;
+        }
+
+        if (registration.ImplementationTypeResolver != null)
+            return DescribeType(typeResolver, registration.ImplementationTypeResolver(type), resolveOptions, isAvailable);
+
+        if (registration.DeclaredDependencies != null)
+        {
+            var dependencyOptions = new ResolveOptions { AutoResolve = resolveOptions.AutoWiring, AutoWiring = resolveOptions.AutoWiring };
+            var satisfied = registration.DeclaredDependencies.All(x => typeResolver.IsResolvable(x, dependencyOptions) || isAvailable?.Invoke(x) == true);
+            return new ConstructionInfo(null, null, registration.DeclaredDependencies, satisfied);
+        }
+
+        return ConstructionInfo.Opaque;
+
+        static ConstructionInfo? DescribeType(ITypeResolver typeResolver, Type type, ResolveOptions resolveOptions, Func<RegistrationId, bool>? isAvailable)
+        {
+            if (!TypeResolver.TrySelectConstructor(typeResolver, type, resolveOptions, isAvailable, out var constructor, out var isSatisfied))
+                return null;
+
+            var dependencies = constructor!.GetParameters().Select(x => new RegistrationId(x.ParameterType)).ToArray();
+            return new ConstructionInfo(type, constructor, dependencies, isSatisfied);
+        }
+    }
+
+    /// <inheritdoc cref="GetConstruction(ITypeResolver,RegistrationId,ResolveOptions?,Func{RegistrationId,bool}?)"/>
+    public static ConstructionInfo? GetConstruction(this ITypeResolver typeResolver, Type type, string? name = null, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        return GetConstruction(typeResolver, new RegistrationId(type) { Name = name }, resolveOptions, isAvailable);
+    }
+
+    /// <inheritdoc cref="GetConstruction(ITypeResolver,RegistrationId,ResolveOptions?,Func{RegistrationId,bool}?)"/>
+    public static ConstructionInfo? GetConstruction<T>(this ITypeResolver typeResolver, string? name = null, ResolveOptions? resolveOptions = null, Func<RegistrationId, bool>? isAvailable = null)
+    {
+        return GetConstruction(typeResolver, typeof(T), name, resolveOptions, isAvailable);
     }
 
     /// <summary>

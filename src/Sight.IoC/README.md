@@ -153,6 +153,27 @@ container.Resolve<MyService>();
 
 Custom containers can take part in this by implementing `IDisposalTracker`.
 
+## Inspecting what a service requires
+
+`GetConstruction` tells what a registered service needs **without building it**. For a registration by type it applies the rule of the resolution: constructors are ordered by complexity and the first one whose parameters can all be injected is chosen.
+
+```csharp
+container.RegisterType<MyService, IService>();
+
+var info = container.GetConstruction<IService>();
+// info.ImplementationType = MyService
+// info.ParameterTypes     = the types of the constructor that Resolve would call
+// info.IsSatisfied        = all of them can be injected
+```
+
+* A registration by provider (factory) or by instance is **opaque**: `info.IsOpaque` is true and nothing is known about its dependencies.
+* A registration by expression gives the dependencies declared with `Arg.Of<T>()`.
+* The result is `null` when nothing is registered for the service (a concrete type is described only with `ResolveOptions.AutoResolve`).
+* When a dependency is not registered yet but will be, declare it with the `isAvailable` parameter so it is considered injectable. With missing dependencies `IsSatisfied` is false and `Constructor` is the most complete constructor.
+* `IEnumerable<T>`, arrays and other built-in resolutions are not described.
+
+This allows to walk the dependency graph transitively: call `GetConstruction` for each type of `ParameterTypes`.
+
 ## Resolution
 
 You can resolve a service by calling `Resolve` method...
