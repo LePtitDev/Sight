@@ -115,6 +115,21 @@ container.RegisterType(typeof(MyService<>), typeof(IService<>));
 var service = container.Resolve<IService<string>>();
 ```
 
+## Lifetimes
+
+Every registration has an explicit lifetime:
+
+* `Lifetime.Transient` (default): a new instance is created for each resolution.
+* `Lifetime.Singleton`: a single instance is created on first resolution and shared. The creation is atomic, so concurrent resolutions never create two instances (this includes registrations made with a provider or an expression). Generic registrations get one instance per closed type.
+
+```csharp
+container.RegisterType<MyService, IService>(Lifetime.Singleton);
+container.RegisterProvider<IOther>((t, o) => new Other(), Lifetime.Singleton);
+container.RegisterExpression<IThird>(() => new Third(Arg.Of<IService>()), Lifetime.Singleton);
+```
+
+The `lazy: true` parameter of the existing methods is still supported, it is the same as `Lifetime.Singleton`.
+
 ## Resolution
 
 You can resolve a service by calling `Resolve` method...
