@@ -46,10 +46,31 @@ var services = container.BuildServicesCollection();
 
 ```csharp
 var services = new ServiceCollection();
-services.AddLogger();
+services.AddLogging();
+services.AddOptions();
+services.AddHttpClient();
 
 container.RegisterServicesCollection(services);
 
 var provider = container.GetServiceProvider();
-var logger = container.Resolve<ILogger>(resolveOptions: new object[] { provider }); // = ILogger
+var loggerFactory = provider.GetRequiredService<ILoggerFactory>(); // always the same instance
+var httpClient = provider.GetRequiredService<IHttpClientFactory>().CreateClient();
 ```
+
+The semantic of Microsoft Dependency Injection is respected:
+
+| Microsoft DI | Sight.IoC |
+| --- | --- |
+| `ServiceLifetime.Singleton` | `Lifetime.Singleton` (created once, atomically) |
+| `ServiceLifetime.Transient` | `Lifetime.Transient` |
+| `ServiceLifetime.Scoped` | instance of the **root scope**: a singleton of the container |
+| `ImplementationInstance` | instance, **not** owned (never disposed by the container) |
+| `ImplementationType` | type resolved with constructor injection, open generics included |
+| `ImplementationFactory` | factory called with an `IServiceProvider` over the container |
+| keyed services | **not supported**: `RegisterServicesCollection` throws an `IoCException` that names the service and the key, and registers nothing |
+
+Singletons (and scoped services) created from the collection are owned by the container, they are disposed when it is disposed (see `Sight.IoC` documentation).
+
+`IServiceProvider`, `IServiceScopeFactory` and `IServiceProviderIsService` are registered in the container (unless you already registered them).
+Scopes are minimal: a scope resolves from the container, so scoped services are shared with the root scope and disposing a scope never disposes a singleton.
+`GetServiceProvider()` also supports `GetRequiredService`, `CreateScope()` and `IServiceProviderIsService`.

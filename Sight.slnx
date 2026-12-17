@@ -37,6 +37,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Sight.Encoding.Tests/Sight.Encoding.Tests.csproj" />
+    <Project Path="tests/Sight.IoC.MsDI.Tests/Sight.IoC.MsDI.Tests.csproj" />
     <Project Path="tests/Sight.IoC.Tests/Sight.IoC.Tests.csproj" />
     <Project Path="tests/Sight.Linq.Tests/Sight.Linq.Tests.csproj" />
     <Project Path="tests/Sight.Logging.Extensions.Tests/Sight.Logging.Extensions.Tests.csproj" />
