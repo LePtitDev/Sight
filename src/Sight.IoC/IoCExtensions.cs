@@ -342,6 +342,7 @@ public static class IoCExtensions
         }
 
         var cache = lifetime == Lifetime.Singleton ? new SingletonCache() : null;
+        var tracker = typeContainer as IDisposalTracker;
         Func<Type, Type> typeResolver = type.IsGenericTypeDefinition ? baseType => type.MakeGenericType(baseType.GetGenericArguments()) : _ => type;
 
         typeContainer.Register(new Registration(asTypes, ResolveDelegate, name, ResolvePredicate)
@@ -358,7 +359,16 @@ public static class IoCExtensions
         object ResolveDelegate(Type t, ResolveOptions options)
         {
             var resolvedType = typeResolver(t);
-            return cache == null ? Create(resolvedType, options) : cache.GetOrCreate(resolvedType, () => Create(resolvedType, options));
+            if (cache == null)
+                return Create(resolvedType, options);
+
+            DisposalHelpers.ThrowIfDisposed(tracker);
+            return cache.GetOrCreate(resolvedType, () =>
+            {
+                var instance = Create(resolvedType, options);
+                DisposalHelpers.TrackCreated(tracker, instance);
+                return instance;
+            });
         }
 
         object Create(Type resolvedType, ResolveOptions options)
@@ -413,7 +423,7 @@ public static class IoCExtensions
     /// </summary>
     public static void RegisterProvider(this ITypeRegistrar typeRegistrar, Type type, ResolveDelegate resolver, Lifetime lifetime, string? name = null)
     {
-        typeRegistrar.Register(new Registration(type, Singleton(type, resolver, lifetime), name));
+        typeRegistrar.Register(new Registration(type, Singleton(typeRegistrar, type, resolver, lifetime), name));
     }
 
     /// <inheritdoc cref="RegisterProvider(ITypeRegistrar,Type,ResolveDelegate,Lifetime,string?)"/>
@@ -458,7 +468,7 @@ public static class IoCExtensions
             return factory(args);
         };
 
-        typeContainer.Register(new Registration(typeof(T), Singleton(typeof(T), resolver, lifetime), name, (_, options) =>
+        typeContainer.Register(new Registration(typeof(T), Singleton(typeContainer, typeof(T), resolver, lifetime), name, (_, options) =>
         {
             var dependencyOptions = GetDependencyOptions(options);
             return dependencies.All(x => typeContainer.IsResolvable(x, dependencyOptions));
@@ -487,10 +497,37 @@ public static class IoCExtensions
         RegisterProvider(typeRegistrar, type, (_, _) => value, name);
     }
 
-    /// <inheritdoc cref="RegisterInstance"/>
+    /// <inheritdoc cref="RegisterInstance(ITypeRegistrar,Type,object,string?)"/>
     public static void RegisterInstance<T>(this ITypeRegistrar typeRegistrar, T value, string? name = null) where T : notnull
     {
         RegisterInstance(typeRegistrar, typeof(T), value, name);
+    }
+
+    /// <summary>
+    /// Register a service instance and indicates if the container owns it.
+    /// An owned instance is disposed with the container, in the reverse order of creation. An instance that is not owned is never disposed by the container
+    /// </summary>
+    /// <exception cref="IoCException">The instance is owned but the registrar cannot own instances (see <see cref="IDisposalTracker"/>)</exception>
+    public static void RegisterInstance(this ITypeRegistrar typeRegistrar, Type type, object value, bool owned, string? name = null)
+    {
+        if (!type.IsInstanceOfType(value))
+            throw new IoCException($"Value is not instance of type '{type}' (Current: {value})");
+
+        if (owned)
+        {
+            if (typeRegistrar is not IDisposalTracker tracker)
+                throw new IoCException($"The registrar '{typeRegistrar.GetType()}' cannot own instances, it does not implement {nameof(IDisposalTracker)}");
+
+            tracker.Track(value);
+        }
+
+        RegisterProvider(typeRegistrar, type, (_, _) => value, name);
+    }
+
+    /// <inheritdoc cref="RegisterInstance(ITypeRegistrar,Type,object,bool,string?)"/>
+    public static void RegisterInstance<T>(this ITypeRegistrar typeRegistrar, T value, bool owned, string? name = null) where T : notnull
+    {
+        RegisterInstance(typeRegistrar, typeof(T), value, owned, name);
     }
 
     private static Lifetime ToLifetime(bool lazy)
@@ -501,13 +538,23 @@ public static class IoCExtensions
     /// <summary>
     /// Wrap a resolver so a singleton is created only once (per resolved type for generic registrations), even with concurrent resolutions
     /// </summary>
-    private static ResolveDelegate Singleton(Type registeredType, ResolveDelegate resolver, Lifetime lifetime)
+    private static ResolveDelegate Singleton(ITypeRegistrar registrar, Type registeredType, ResolveDelegate resolver, Lifetime lifetime)
     {
         if (lifetime != Lifetime.Singleton)
             return resolver;
 
         var cache = new SingletonCache();
-        return (t, o) => cache.GetOrCreate(registeredType.IsGenericTypeDefinition ? t : registeredType, () => resolver(t, o));
+        var tracker = registrar as IDisposalTracker;
+        return (t, o) =>
+        {
+            DisposalHelpers.ThrowIfDisposed(tracker);
+            return cache.GetOrCreate(registeredType.IsGenericTypeDefinition ? t : registeredType, () =>
+            {
+                var instance = resolver(t, o);
+                DisposalHelpers.TrackCreated(tracker, instance);
+                return instance;
+            });
+        };
     }
 
     /// <summary>

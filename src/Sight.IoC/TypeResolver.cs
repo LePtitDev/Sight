@@ -67,6 +67,7 @@ public class TypeResolver : ITypeResolver
     /// <inheritdoc />
     public bool TryResolveActivator(RegistrationId identifier, ResolveOptions resolveOptions, [NotNullWhen(true)] out Func<object>? activator)
     {
+        ThrowIfDisposed();
         var type = identifier.Type;
         if (!resolveOptions.NewInstance)
         {
@@ -167,6 +168,7 @@ public class TypeResolver : ITypeResolver
     /// <inheritdoc />
     public bool TryResolveInvoker(MethodInfo method, object? instance, ResolveOptions resolveOptions, [NotNullWhen(true)] out Func<object?>? invoker)
     {
+        ThrowIfDisposed();
         if (instance != null && (method.DeclaringType == null || !method.DeclaringType.IsInstanceOfType(instance)))
             throw new IoCException("Instance not assignable to declaring type of method");
 
@@ -175,6 +177,14 @@ public class TypeResolver : ITypeResolver
 
         resolveOptions.IsAsync |= typeof(Task).IsAssignableFrom(method.ReturnType);
         return TryCreateInvoker(this, method, resolveOptions, p => method.Invoke(instance, p), out invoker);
+    }
+
+    /// <summary>
+    /// Called before each resolution, an implementation that can be disposed throws an <see cref="ObjectDisposedException"/> when it is disposed
+    /// </summary>
+    /// <exception cref="ObjectDisposedException"/>
+    protected virtual void ThrowIfDisposed()
+    {
     }
 
     /// <summary>

@@ -130,6 +130,29 @@ container.RegisterExpression<IThird>(() => new Third(Arg.Of<IService>()), Lifeti
 
 The `lazy: true` parameter of the existing methods is still supported, it is the same as `Lifetime.Singleton`.
 
+## Disposal
+
+`TypeContainer` implements `IDisposable` and `IAsyncDisposable`. It owns:
+
+* the singletons it created (including singletons created by a provider or an expression),
+* the instances registered as owned: `container.RegisterInstance(new MyService(), owned: true)`.
+
+When the container is disposed, those instances are disposed in the **reverse order of their creation** (so a service is disposed before its dependencies). `DisposeAsync` prefers `IAsyncDisposable` to `IDisposable`, `Dispose` prefers `IDisposable` (an `IAsyncDisposable`-only service is waited on a thread-pool thread). Every instance is disposed even if one throws, the failures are then rethrown (as an `AggregateException` when there are several).
+
+Transient instances are never tracked and an instance registered without `owned: true` is never disposed by the container (you keep its ownership).
+
+Once disposed, any resolution or registration throws an `ObjectDisposedException`.
+
+```csharp
+await using var container = new TypeContainer();
+container.RegisterType<MyService>(Lifetime.Singleton);
+
+container.Resolve<MyService>();
+// MyService is disposed with the container
+```
+
+Custom containers can take part in this by implementing `IDisposalTracker`.
+
 ## Resolution
 
 You can resolve a service by calling `Resolve` method...
